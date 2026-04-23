@@ -1,0 +1,318 @@
+// Package builder wires parser + summary + store together: walk a vault,
+// parse its markdown files, resolve wikilinks, and persist the typed graph.
+//
+// The build runs in two passes inside a single transaction:
+//  1. Upsert notes for every dirty file so all ids are known.
+//  2. Reset outgoing edges per source and reinsert wikilink / tag / folder
+//     edges. Stub nodes are created for unresolved wikilinks.
+//
+// A file is "dirty" when its (mtime, content_hash) differs from the last
+// recorded sync row. Unchanged files are skipped entirely.
+package builder
+
+import (
+	"crypto/sha1"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/felixtorres/vault-graph/internal/config"
+	"github.com/felixtorres/vault-graph/internal/graph"
+	"github.com/felixtorres/vault-graph/internal/parser"
+	"github.com/felixtorres/vault-graph/internal/store"
+	"github.com/felixtorres/vault-graph/internal/summary"
+)
+
+// BuildResult is a short tally returned by Build for the CLI to print.
+type BuildResult struct {
+	NotesIndexed   int
+	EdgesInserted  int
+	TagsCreated    int
+	StubsCreated   int
+	AmbiguousCount int
+	Skipped        int
+	Duration       time.Duration
+}
+
+// dirtyFile is a file whose (mtime, hash) differs from the stored sync row,
+// or which has no sync row yet. Pre-read so the parse phase doesn't touch
+// disk again.
+type dirtyFile struct {
+	rel     string
+	info    os.FileInfo
+	content []byte
+	hash    string
+	parsed  *parser.ParseResult
+}
+
+// Build indexes vault into db honoring cfg.IgnoreGlobs. Safe to call
+// against an already-populated db — unchanged files are skipped.
+func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) {
+	start := time.Now()
+	result := &BuildResult{}
+
+	paths, err := walkVault(vault, cfg.IgnoreGlobs)
+	if err != nil {
+		return nil, fmt.Errorf("walk vault: %w", err)
+	}
+
+	idx := buildStemIndex(paths)
+
+	dirty, skipped, err := collectDirty(vault, paths, db)
+	if err != nil {
+		return nil, err
+	}
+	result.Skipped = skipped
+
+	for i := range dirty {
+		pr, err := parser.Parse(dirty[i].content, filepath.Join(vault, dirty[i].rel))
+		if err != nil {
+			return nil, fmt.Errorf("parse %q: %w", dirty[i].rel, err)
+		}
+		dirty[i].parsed = pr
+	}
+
+	err = db.WithTx(func(tx *sql.Tx) error {
+		pathToNodeID := make(map[string]int64, len(dirty))
+		tagToID := make(map[string]int64)
+		folderToID := make(map[string]int64)
+
+		// Pass 1: upsert note nodes for every dirty file.
+		for _, df := range dirty {
+			sum := summary.Extract(df.parsed.Frontmatter, df.parsed.Body, df.parsed.Title, summary.DefaultMaxChars)
+			id, err := db.UpsertNode(tx, graph.Node{
+				Type:        graph.NodeNote,
+				Path:        df.rel,
+				Title:       df.parsed.Title,
+				Summary:     sum,
+				Body:        df.parsed.Body,
+				WordCount:   df.parsed.WordCount,
+				ModifiedAt:  df.info.ModTime(),
+				ContentHash: df.hash,
+				Frontmatter: df.parsed.Frontmatter,
+			})
+			if err != nil {
+				return err
+			}
+			pathToNodeID[df.rel] = id
+			result.NotesIndexed++
+		}
+
+		// Pass 2: reset and reinsert edges per source.
+		for _, df := range dirty {
+			sourceID := pathToNodeID[df.rel]
+
+			if _, err := db.DeleteEdgesFromSource(tx, sourceID); err != nil {
+				return err
+			}
+
+			for _, w := range df.parsed.Wikilinks {
+				r := idx.resolveWikilink(w)
+				targetID, context, err := targetFor(tx, db, r, pathToNodeID, result)
+				if err != nil {
+					return err
+				}
+				if r.IsEmbed {
+					if context != "" {
+						context = context + "|embed"
+					} else {
+						context = "embed"
+					}
+				}
+				if _, err := db.InsertEdge(tx, graph.Edge{
+					SourceID:    sourceID,
+					TargetID:    targetID,
+					Type:        r.EdgeType(),
+					Context:     context,
+					SectionPath: w.InSection,
+				}); err != nil {
+					return err
+				}
+				result.EdgesInserted++
+			}
+
+			for _, tag := range df.parsed.Tags {
+				tagPath := "tag:" + strings.ToLower(tag)
+				tagID, ok := tagToID[tagPath]
+				if !ok {
+					id, err := db.UpsertNode(tx, graph.Node{
+						Type:  graph.NodeTag,
+						Path:  tagPath,
+						Title: tag,
+					})
+					if err != nil {
+						return err
+					}
+					tagToID[tagPath] = id
+					tagID = id
+					result.TagsCreated++
+				}
+				if _, err := db.InsertEdge(tx, graph.Edge{
+					SourceID: sourceID,
+					TargetID: tagID,
+					Type:     graph.EdgeTaggedWith,
+				}); err != nil {
+					return err
+				}
+				result.EdgesInserted++
+			}
+
+			dir := filepath.ToSlash(filepath.Dir(df.rel))
+			if dir != "." && dir != "" {
+				folderPath := "folder:" + dir
+				folderID, ok := folderToID[folderPath]
+				if !ok {
+					id, err := db.UpsertNode(tx, graph.Node{
+						Type:  graph.NodeFolder,
+						Path:  folderPath,
+						Title: filepath.Base(dir),
+					})
+					if err != nil {
+						return err
+					}
+					folderToID[folderPath] = id
+					folderID = id
+				}
+				if _, err := db.InsertEdge(tx, graph.Edge{
+					SourceID: sourceID,
+					TargetID: folderID,
+					Type:     graph.EdgeContainedIn,
+				}); err != nil {
+					return err
+				}
+				result.EdgesInserted++
+			}
+
+			if err := db.UpsertSync(tx, df.rel, df.info.ModTime().Unix(), df.hash); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	result.Duration = time.Since(start)
+	return result, nil
+}
+
+// collectDirty walks the paths, stats and reads each, and returns the
+// files whose (mtime, content_hash) have changed since the last sync.
+func collectDirty(vault string, paths []string, db *store.DB) ([]dirtyFile, int, error) {
+	dirty := make([]dirtyFile, 0, len(paths))
+	skipped := 0
+	for _, rel := range paths {
+		abs := filepath.Join(vault, rel)
+		info, err := os.Stat(abs)
+		if err != nil {
+			return nil, 0, fmt.Errorf("stat %q: %w", rel, err)
+		}
+		content, err := os.ReadFile(abs)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read %q: %w", rel, err)
+		}
+		hash := contentHash(content)
+
+		prevMtime, prevHash, err := db.GetSync(rel)
+		if err != nil {
+			return nil, 0, err
+		}
+		if prevMtime == info.ModTime().Unix() && prevHash == hash {
+			skipped++
+			continue
+		}
+
+		dirty = append(dirty, dirtyFile{
+			rel:     rel,
+			info:    info,
+			content: content,
+			hash:    hash,
+		})
+	}
+	return dirty, skipped, nil
+}
+
+// targetFor resolves an edge's target node id based on the ResolveResult.
+// It looks up dirty-pass-1 ids first, then the DB for pre-existing nodes,
+// and finally upserts a stub or shell as a last resort.
+func targetFor(
+	tx *sql.Tx,
+	db *store.DB,
+	r graph.ResolveResult,
+	pathToNodeID map[string]int64,
+	result *BuildResult,
+) (int64, string, error) {
+	switch r.Status {
+	case graph.StatusMatched:
+		if id, ok := pathToNodeID[r.ResolvedPath]; ok {
+			return id, "", nil
+		}
+		n, err := db.GetNodeByPath(r.ResolvedPath)
+		if err != nil {
+			return 0, "", err
+		}
+		if n != nil {
+			return n.ID, "", nil
+		}
+		// Defensive: stem index pointed somewhere unindexed. Insert shell.
+		id, err := upsertShell(tx, db, r.ResolvedPath)
+		return id, "", err
+
+	case graph.StatusStub:
+		stubPath := "_stub/" + r.RawTarget + ".md"
+		id, err := db.UpsertNode(tx, graph.Node{
+			Type:        graph.NodeNote,
+			Path:        stubPath,
+			Title:       r.RawTarget,
+			Frontmatter: map[string]any{"_stub": true},
+		})
+		if err != nil {
+			return 0, "", err
+		}
+		result.StubsCreated++
+		return id, "stub", nil
+
+	case graph.StatusAmbiguous:
+		result.AmbiguousCount++
+		// Pick the first candidate; mark the edge for later inspection.
+		pick := r.Candidates[0]
+		if id, ok := pathToNodeID[pick]; ok {
+			return id, "ambiguous:first-candidate", nil
+		}
+		n, err := db.GetNodeByPath(pick)
+		if err != nil {
+			return 0, "", err
+		}
+		if n != nil {
+			return n.ID, "ambiguous:first-candidate", nil
+		}
+		id, err := upsertShell(tx, db, pick)
+		return id, "ambiguous:first-candidate", err
+
+	default:
+		return 0, "", fmt.Errorf("unknown resolve status %q", r.Status)
+	}
+}
+
+// upsertShell inserts a minimal note at path if one doesn't exist,
+// returning its id. Used as a defensive fallback in targetFor.
+func upsertShell(tx *sql.Tx, db *store.DB, path string) (int64, error) {
+	return db.UpsertNode(tx, graph.Node{
+		Type:  graph.NodeNote,
+		Path:  path,
+		Title: strings.TrimSuffix(filepath.Base(path), ".md"),
+	})
+}
+
+// contentHash returns the hex SHA-1 of content. SHA-1 is sufficient for
+// change detection — collisions at vault scale are not a concern.
+func contentHash(content []byte) string {
+	sum := sha1.Sum(content)
+	return hex.EncodeToString(sum[:])
+}
