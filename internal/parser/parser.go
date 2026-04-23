@@ -2,7 +2,16 @@
 // See PRD §4.1 for the scope of extracted tokens.
 package parser
 
-import "fmt"
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	meta "github.com/yuin/goldmark-meta"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
+)
 
 // ParseResult is what parsing a single file produces.
 type ParseResult struct {
@@ -22,25 +31,151 @@ type Heading struct {
 	Line  int
 }
 
-// Wikilink is a [[target]], [[target|alias]], ![[target]], [[target#heading]],
-// or [[target#^block]] reference.
+// Wikilink is a `[[target]]`, `[[target|alias]]`, `![[target]]`,
+// `[[target#heading]]`, or `[[target#^block]]` reference.
 type Wikilink struct {
-	RawTarget  string // text between [[ and ]], including any #heading or #^block suffix
-	Alias      string // text after | inside the brackets; empty if none
-	IsEmbed    bool   // true for ![[…]] (transclusion)
-	InSection  string // heading path of the enclosing section (e.g. "Vision > Goals")
-	LineNumber int
+	RawTarget     string // target stem, excluding #heading / #^block suffix and any |alias
+	Alias         string // text after |; empty if none
+	IsEmbed       bool   // true for ![[…]] (transclusion)
+	HeadingAnchor string // text after #, excluding #^; empty if none
+	BlockID       string // text after #^; empty if none
+	InSection     string // heading path of the enclosing section (e.g. "Vision > Goals")
+	LineNumber    int
+}
+
+// newMarkdown returns a goldmark instance with our Obsidian extensions wired in.
+func newMarkdown() goldmark.Markdown {
+	return goldmark.New(
+		goldmark.WithExtensions(
+			meta.Meta,
+			&WikilinkExtension{},
+			&TagExtension{},
+		),
+	)
 }
 
 // Parse reads markdown content and returns its extracted tokens.
-//
-// Implementation checklist (DEV_PLAN step 3):
-//   - Frontmatter (YAML between --- at top of file)
-//   - Headings H1–H6
-//   - Wikilinks incl. embeds, aliases, heading anchors, block refs
-//   - Tags (inline #tag + frontmatter tags: list)
-//   - Code-block exclusion: wikilinks inside fenced ``` or ~~~ blocks MUST NOT count
-//   - Case-insensitive wikilink target resolution (deferred to builder, but parser records raw)
 func Parse(content []byte, path string) (*ParseResult, error) {
-	return nil, fmt.Errorf("parser.Parse not yet implemented — see DEV_PLAN step 3")
+	md := newMarkdown()
+	reader := text.NewReader(content)
+	pc := parser.NewContext()
+	root := md.Parser().Parse(reader, parser.WithContext(pc))
+
+	result := &ParseResult{
+		Frontmatter: meta.Get(pc),
+		Body:        string(content),
+		WordCount:   len(strings.Fields(string(content))),
+	}
+
+	// Track the current heading breadcrumb while walking. AST order is
+	// document order, so whatever heading was last seen is the enclosing
+	// section for any subsequent inline node until another heading appears.
+	var breadcrumb []string
+
+	_ = ast.Walk(root, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch node := n.(type) {
+		case *ast.Heading:
+			text := strings.TrimSpace(string(node.Text(content)))
+			// Breadcrumb tracks H2+ sections; H1 is treated as the document
+			// title (available via ParseResult.Title) and resets the path.
+			if node.Level == 1 {
+				breadcrumb = breadcrumb[:0]
+			} else {
+				target := node.Level - 2
+				if target < len(breadcrumb) {
+					breadcrumb = breadcrumb[:target]
+				} else {
+					for len(breadcrumb) < target {
+						breadcrumb = append(breadcrumb, "")
+					}
+				}
+				breadcrumb = append(breadcrumb, text)
+			}
+			result.Headings = append(result.Headings, Heading{
+				Level: node.Level,
+				Text:  text,
+			})
+		case *wikilinkNode:
+			result.Wikilinks = append(result.Wikilinks, Wikilink{
+				RawTarget:     node.rawTarget,
+				Alias:         node.alias,
+				IsEmbed:       node.isEmbed,
+				HeadingAnchor: node.headingAnchor,
+				BlockID:       node.blockID,
+				InSection:     strings.Join(breadcrumb, " > "),
+			})
+		case *tagNode:
+			result.Tags = appendUnique(result.Tags, node.name)
+		}
+		return ast.WalkContinue, nil
+	})
+
+	result.Tags = mergeFrontmatterTags(result.Tags, result.Frontmatter)
+	result.Title = resolveTitle(result.Frontmatter, result.Headings, path)
+
+	return result, nil
+}
+
+// resolveTitle applies the title ladder:
+// frontmatter.title → first H1 → filename stem.
+func resolveTitle(frontmatter map[string]any, headings []Heading, path string) string {
+	if v, ok := frontmatter["title"]; ok {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, h := range headings {
+		if h.Level == 1 && h.Text != "" {
+			return h.Text
+		}
+	}
+	base := filepath.Base(path)
+	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
+// mergeFrontmatterTags folds frontmatter `tags:` into the inline-tag list.
+// Accepts a list (`tags: [a, b]`) or a comma-separated string (`tags: "a, b"`).
+// Case is preserved; deduping is case-insensitive by lowercasing.
+func mergeFrontmatterTags(inline []string, frontmatter map[string]any) []string {
+	raw, ok := frontmatter["tags"]
+	if !ok {
+		return inline
+	}
+	var fromFM []string
+	switch v := raw.(type) {
+	case []any:
+		for _, x := range v {
+			if s, ok := x.(string); ok {
+				fromFM = append(fromFM, s)
+			}
+		}
+	case []string:
+		fromFM = v
+	case string:
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				fromFM = append(fromFM, s)
+			}
+		}
+	}
+	out := inline
+	for _, t := range fromFM {
+		out = appendUnique(out, t)
+	}
+	return out
+}
+
+// appendUnique appends s to list if no existing entry matches s
+// case-insensitively. Preserves the first-seen casing.
+func appendUnique(list []string, s string) []string {
+	ls := strings.ToLower(s)
+	for _, existing := range list {
+		if strings.ToLower(existing) == ls {
+			return list
+		}
+	}
+	return append(list, s)
 }
