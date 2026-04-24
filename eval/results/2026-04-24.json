@@ -1,0 +1,75 @@
+{
+  "run_at": "2026-04-24T11:09:52.612008402Z",
+  "vault": "/home/felix/Documents/ClawdNotes",
+  "db": "/tmp/TestEvalHarness818031829/001/eval.db",
+  "results": [
+    {
+      "name": "Q1:prxia-status",
+      "description": "What's the current status of prxia — phase, recent work, next step?",
+      "today_tool_calls": 7,
+      "today_bytes_read": 13593,
+      "today_tokens_est": 3398,
+      "vg_tool_calls": 1,
+      "vg_bytes_returned": 2459,
+      "vg_tokens_est": 614,
+      "token_reduction_x": 5.534201954397394,
+      "tool_call_reduction_x": 7,
+      "notes": "read 3 daily mentions | subgraph of 20 nodes"
+    },
+    {
+      "name": "Q2:thematic-research",
+      "description": "What have I saved about agent architectures / multi-agent orchestration?",
+      "today_tool_calls": 11,
+      "today_bytes_read": 135560,
+      "today_tokens_est": 33890,
+      "vg_tool_calls": 1,
+      "vg_bytes_returned": 11596,
+      "vg_tokens_est": 2899,
+      "token_reduction_x": 11.690238013107969,
+      "tool_call_reduction_x": 11,
+      "notes": "read 10 of matched files | 40 FTS hits with summaries"
+    },
+    {
+      "name": "Q3:personal-website-backlinks",
+      "description": "Which notes reference personal-website?",
+      "today_tool_calls": 1,
+      "today_bytes_read": 139906,
+      "today_tokens_est": 34976,
+      "vg_tool_calls": 1,
+      "vg_bytes_returned": 2138,
+      "vg_tokens_est": 534,
+      "token_reduction_x": 65.49812734082397,
+      "tool_call_reduction_x": 1,
+      "notes": "grep with context | 20 backlinks with section path"
+    },
+    {
+      "name": "Q4:weekly-daily",
+      "description": "Summarize this week's daily notes (Mon–Sun).",
+      "today_tool_calls": 8,
+      "today_bytes_read": 10686,
+      "today_tokens_est": 2671,
+      "vg_tool_calls": 1,
+      "vg_bytes_returned": 11825,
+      "vg_tokens_est": 2956,
+      "token_reduction_x": 0.9035859269282814,
+      "tool_call_reduction_x": 8,
+      "notes": "glob + 7 reads | 7 daily notes returned"
+    },
+    {
+      "name": "Q5:db-insight-graph-blast-radius",
+      "description": "About to archive db-insight-graph — what else needs updating?",
+      "today_tool_calls": 7,
+      "today_bytes_read": 225647,
+      "today_tokens_est": 56411,
+      "vg_tool_calls": 1,
+      "vg_bytes_returned": 12079,
+      "vg_tokens_est": 3019,
+      "token_reduction_x": 18.68532626697582,
+      "tool_call_reduction_x": 7,
+      "notes": "grep + context-grep + 5 reads | 74 external references with section granularity"
+    }
+  ],
+  "total_today_tokens": 131346,
+  "total_vg_tokens": 10022,
+  "aggregate_reduction_x": 13.10576731191379
+}
