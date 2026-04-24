@@ -1,7 +1,7 @@
 package graph
 
 // SchemaVersion is bumped on breaking changes to Schema.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Schema is the v1 DDL, applied on `init`. See PRD §4.3.
 //
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE TABLE IF NOT EXISTS sync (
     path          TEXT PRIMARY KEY,
     mtime         INTEGER NOT NULL,
+    size          INTEGER NOT NULL DEFAULT 0,
     content_hash  TEXT NOT NULL,
     indexed_at    TEXT DEFAULT CURRENT_TIMESTAMP
 );

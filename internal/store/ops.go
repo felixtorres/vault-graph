@@ -136,17 +136,20 @@ func (d *DB) RenameNode(tx *sql.Tx, oldPath, newPath string) error {
 	return nil
 }
 
-// UpsertSync records that path was indexed with the given mtime + content hash.
-func (d *DB) UpsertSync(tx *sql.Tx, path string, mtime int64, hash string) error {
+// UpsertSync records that path was indexed with the given mtime, size, and
+// content hash. The (mtime, size) pair is the fast path in collectDirty:
+// when both match on a subsequent sync, we skip the file read entirely.
+func (d *DB) UpsertSync(tx *sql.Tx, path string, mtime, size int64, hash string) error {
 	const q = `
-INSERT INTO sync (path, mtime, content_hash)
-VALUES (?, ?, ?)
+INSERT INTO sync (path, mtime, size, content_hash)
+VALUES (?, ?, ?, ?)
 ON CONFLICT(path) DO UPDATE SET
     mtime        = excluded.mtime,
+    size         = excluded.size,
     content_hash = excluded.content_hash,
     indexed_at   = CURRENT_TIMESTAMP`
 
-	if _, err := tx.Exec(q, path, mtime, hash); err != nil {
+	if _, err := tx.Exec(q, path, mtime, size, hash); err != nil {
 		return fmt.Errorf("upsert sync %q: %w", path, err)
 	}
 	return nil
@@ -190,19 +193,20 @@ FROM nodes WHERE path = ?`
 	return &n, nil
 }
 
-// GetSync returns the last-indexed (mtime, hash) for path. Both zero values
-// are returned when path is unknown.
-func (d *DB) GetSync(path string) (mtime int64, hash string, err error) {
+// GetSync returns the last-indexed (mtime, size, hash) for path. All zero
+// values are returned when path is unknown. Rows migrated up from schema v1
+// carry size=0 until their next re-index.
+func (d *DB) GetSync(path string) (mtime, size int64, hash string, err error) {
 	err = d.sqlDB.QueryRow(
-		`SELECT mtime, content_hash FROM sync WHERE path = ?`, path,
-	).Scan(&mtime, &hash)
+		`SELECT mtime, size, content_hash FROM sync WHERE path = ?`, path,
+	).Scan(&mtime, &size, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", nil
+		return 0, 0, "", nil
 	}
 	if err != nil {
-		return 0, "", fmt.Errorf("get sync %q: %w", path, err)
+		return 0, 0, "", fmt.Errorf("get sync %q: %w", path, err)
 	}
-	return mtime, hash, nil
+	return mtime, size, hash, nil
 }
 
 // CountNodesByType returns a map of NodeType → count across the whole DB.
@@ -241,6 +245,79 @@ func (d *DB) CountEdgesByType() (map[graph.EdgeType]int, error) {
 			return nil, err
 		}
 		out[graph.EdgeType(t)] = c
+	}
+	return out, rows.Err()
+}
+
+// AllNodes returns every node row in id order. Body is omitted to keep the
+// payload small — export and visualization callers don't need it, and full
+// bodies would balloon the result for large vaults.
+func (d *DB) AllNodes() ([]graph.Node, error) {
+	const q = `
+SELECT id, type, path, title, summary, word_count, modified_at, content_hash, frontmatter
+FROM nodes
+ORDER BY id`
+
+	rows, err := d.sqlDB.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("all nodes: %w", err)
+	}
+	defer rows.Close()
+
+	var out []graph.Node
+	for rows.Next() {
+		var (
+			n          graph.Node
+			nodeType   string
+			modifiedAt sql.NullString
+			fmJSON     string
+		)
+		if err := rows.Scan(
+			&n.ID, &nodeType, &n.Path, &n.Title, &n.Summary,
+			&n.WordCount, &modifiedAt, &n.ContentHash, &fmJSON,
+		); err != nil {
+			return nil, err
+		}
+		n.Type = graph.NodeType(nodeType)
+		if modifiedAt.Valid && modifiedAt.String != "" {
+			if t, err := time.Parse(time.RFC3339, modifiedAt.String); err == nil {
+				n.ModifiedAt = t
+			}
+		}
+		if fmJSON != "" {
+			if err := json.Unmarshal([]byte(fmJSON), &n.Frontmatter); err != nil {
+				return nil, fmt.Errorf("unmarshal frontmatter for %q: %w", n.Path, err)
+			}
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// AllEdges returns every edge row in id order.
+func (d *DB) AllEdges() ([]graph.Edge, error) {
+	const q = `
+SELECT id, source_id, target_id, type, context, section_path
+FROM edges
+ORDER BY id`
+
+	rows, err := d.sqlDB.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("all edges: %w", err)
+	}
+	defer rows.Close()
+
+	var out []graph.Edge
+	for rows.Next() {
+		var (
+			e        graph.Edge
+			edgeType string
+		)
+		if err := rows.Scan(&e.ID, &e.SourceID, &e.TargetID, &edgeType, &e.Context, &e.SectionPath); err != nil {
+			return nil, err
+		}
+		e.Type = graph.EdgeType(edgeType)
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

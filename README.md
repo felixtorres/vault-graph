@@ -47,9 +47,28 @@ Requires Go 1.22 or newer. Pure Go build — no CGo, no libsqlite3.
 ./bin/vault-graph search "agent architecture" --limit 5 --human
 ./bin/vault-graph related 2-Projects/foo/README.md --human
 ./bin/vault-graph tags --human
+
+# 4. Export the graph (pipe to Graphviz or any JSON tool).
+./bin/vault-graph export --format dot --types note | dot -Tsvg -o vault.svg
+./bin/vault-graph export --format json --types note,tag > graph.json
 ```
 
 By default the DB lands at `<vault>/.vault-graph/graph.db`. Override with `--db <path>`.
+
+### Per-vault config (`.vault-graphrc`)
+
+Drop a `.vault-graphrc` YAML file at the vault root to set defaults for `init`, `sync`, and `serve`:
+
+```yaml
+# <vault>/.vault-graphrc
+db: custom/graph.db   # relative to vault root, or absolute
+ignore:               # appended to built-ins (.obsidian/**, .git/**, 5-Archive/**, attachments/**)
+  - "drafts/**"
+  - "private/**"
+# ignore_defaults: false   # uncomment to drop built-ins and use only `ignore`
+```
+
+Precedence: `--db` / `--vault` flags override config; config overrides built-in defaults. Pass `--config <path>` to load from a non-default location.
 
 ## Use with Claude Code (MCP)
 
@@ -91,7 +110,7 @@ All tools return JSON; the CLI equivalents take `--human` to switch to a termina
 ## How it works
 
 ```
-cmd/vault-graph/      CLI entrypoint (init, sync, stats, query, search, backlinks, related, tags, serve)
+cmd/vault-graph/      CLI entrypoint (init, sync, stats, query, search, backlinks, related, tags, list, export, serve)
 internal/parser/      goldmark-based markdown parser; custom InlineParsers for [[wikilinks]] and #tags
 internal/summary/     Extraction ladder: frontmatter.description → ## TL;DR → first paragraph → title
 internal/graph/       Node + Edge types; SQLite schema with FTS5 triggers; resolve types
@@ -119,7 +138,7 @@ Deferred for later versions:
 
 - `sqlite-vec` / hybrid semantic retrieval — structural FTS5 already beats the v1 target by 5–7× on the canonical queries, and activating `sqlite-vec` would require swapping the SQLite driver to a CGo one. Revisited when real usage produces a query class that structural alone can't serve.
 - Write tools (`create_node`, `annotate_node`, `add_link`) for agent-authored synthesis.
-- `.vault-graphrc` config file + `export --format dot|json`.
+- Git-diff based incremental sync — considered and declined for v1; fsnotify handles live edits, and `vault-graph sync` now skips unchanged files via a `(mtime, size)` fast path (no-op sync is ~3ms for 163 notes). Revisit if a 5000+ note vault reports it's slow.
 - Section-level summaries; LLM-generated summaries; graph diff.
 - Callouts, Dataview inline fields, markdown-style internal links — currently ignored by the parser.
 

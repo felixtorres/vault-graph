@@ -24,11 +24,12 @@ func openTestDB(t *testing.T) *DB {
 func TestOpenAppliesSchema(t *testing.T) {
 	db := openTestDB(t)
 
-	// schema_version must have exactly one row at the code's SchemaVersion.
+	// schema_version must have one row per applied migration, and its max
+	// must equal the code's SchemaVersion.
 	var count, maxVer int
 	err := db.SQL().QueryRow(`SELECT COUNT(*), COALESCE(MAX(version), 0) FROM schema_version`).Scan(&count, &maxVer)
 	require.NoError(t, err)
-	assert.Equal(t, 1, count)
+	assert.Equal(t, graph.SchemaVersion, count)
 	assert.Equal(t, graph.SchemaVersion, maxVer)
 
 	// Core tables exist.
@@ -68,7 +69,7 @@ func TestReopenDoesNotReapplyMigrations(t *testing.T) {
 	var count int
 	err = db2.SQL().QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&count)
 	require.NoError(t, err)
-	assert.Equal(t, 1, count, "schema_version row must not duplicate on reopen")
+	assert.Equal(t, graph.SchemaVersion, count, "schema_version rows must not duplicate on reopen")
 }
 
 func TestUpsertNodeRoundtrip(t *testing.T) {
@@ -182,27 +183,30 @@ func TestInsertEdgeAndDeleteFromSource(t *testing.T) {
 func TestSyncUpsertAndGet(t *testing.T) {
 	db := openTestDB(t)
 
-	mtime, hash, err := db.GetSync("some/path.md")
+	mtime, size, hash, err := db.GetSync("some/path.md")
 	require.NoError(t, err)
 	assert.Zero(t, mtime)
+	assert.Zero(t, size)
 	assert.Empty(t, hash)
 
 	require.NoError(t, db.WithTx(func(tx *sql.Tx) error {
-		return db.UpsertSync(tx, "some/path.md", 1700000000, "abc123")
+		return db.UpsertSync(tx, "some/path.md", 1700000000, 512, "abc123")
 	}))
 
-	mtime, hash, err = db.GetSync("some/path.md")
+	mtime, size, hash, err = db.GetSync("some/path.md")
 	require.NoError(t, err)
 	assert.EqualValues(t, 1700000000, mtime)
+	assert.EqualValues(t, 512, size)
 	assert.Equal(t, "abc123", hash)
 
 	// Update with newer values.
 	require.NoError(t, db.WithTx(func(tx *sql.Tx) error {
-		return db.UpsertSync(tx, "some/path.md", 1800000000, "def456")
+		return db.UpsertSync(tx, "some/path.md", 1800000000, 1024, "def456")
 	}))
-	mtime, hash, err = db.GetSync("some/path.md")
+	mtime, size, hash, err = db.GetSync("some/path.md")
 	require.NoError(t, err)
 	assert.EqualValues(t, 1800000000, mtime)
+	assert.EqualValues(t, 1024, size)
 	assert.Equal(t, "def456", hash)
 }
 

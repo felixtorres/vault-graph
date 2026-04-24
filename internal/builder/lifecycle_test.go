@@ -108,9 +108,10 @@ func TestBuild_DeleteRemovesNodeAndEdges(t *testing.T) {
 	assert.Nil(t, gone)
 
 	// Sync row must be gone.
-	mt, hash, err := db.GetSync("Projects/Beta.md")
+	mt, size, hash, err := db.GetSync("Projects/Beta.md")
 	require.NoError(t, err)
 	assert.Zero(t, mt)
+	assert.Zero(t, size)
 	assert.Empty(t, hash)
 
 	// Edges touching Beta's old id must be gone (cascade did its job).

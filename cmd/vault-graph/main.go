@@ -40,6 +40,7 @@ var commands = map[string]cmd{
 	"related":   {cmdRelated, "Notes related by shared tag, same folder, or transitive link"},
 	"tags":      {cmdTags, "List tags with counts, or list notes for one tag"},
 	"list":      {cmdList, "List notes by frontmatter filter, path prefix, and/or date range"},
+	"export":    {cmdExport, "Export the graph as DOT (Graphviz) or JSON"},
 	"serve":     {cmdServe, "Start the MCP server over stdio (registers all vault-graph tools)"},
 }
 
@@ -91,6 +92,41 @@ func defaultDBPath(vault string) string {
 	return filepath.Join(vault, ".vault-graph", "graph.db")
 }
 
+// loadConfig reads config from an explicit path if given, otherwise searches
+// vaultRoot for `.vault-graphrc`. An empty vaultRoot with no explicit path
+// returns Default().
+func loadConfig(explicitPath, vaultRoot string) (config.Config, error) {
+	if explicitPath != "" {
+		return config.Load(explicitPath)
+	}
+	if vaultRoot == "" {
+		return config.Default(), nil
+	}
+	return config.LoadFromVault(vaultRoot)
+}
+
+// resolveDB picks the DB path using the precedence:
+//
+//	flag > config (when set to a non-default value) > <vault>/.vault-graph/graph.db
+//
+// The Default() DB value is a relative placeholder; we only honor it from
+// config when the user overrode it explicitly. vault may be empty.
+func resolveDB(flagDB, configDB, vault string) string {
+	if flagDB != "" {
+		return flagDB
+	}
+	if configDB != "" && configDB != config.Default().DB {
+		if filepath.IsAbs(configDB) || vault == "" {
+			return configDB
+		}
+		return filepath.Join(vault, configDB)
+	}
+	if vault == "" {
+		return config.Default().DB
+	}
+	return defaultDBPath(vault)
+}
+
 // ============================================================
 // init / sync
 // ============================================================
@@ -102,6 +138,7 @@ func runBuild(args []string, kind string) error {
 	fs := flag.NewFlagSet(kind, flag.ExitOnError)
 	vault := fs.String("vault", ".", "path to the vault root")
 	dbPath := fs.String("db", "", "path to graph database (default: <vault>/.vault-graph/graph.db)")
+	configPath := fs.String("config", "", "path to .vault-graphrc (default: <vault>/.vault-graphrc if present)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -111,13 +148,12 @@ func runBuild(args []string, kind string) error {
 		return fmt.Errorf("resolve vault path: %w", err)
 	}
 
-	cfg := config.Default()
-	cfg.Vault = absVault
-	if *dbPath != "" {
-		cfg.DB = *dbPath
-	} else {
-		cfg.DB = defaultDBPath(absVault)
+	cfg, err := loadConfig(*configPath, absVault)
+	if err != nil {
+		return err
 	}
+	cfg.Vault = absVault
+	cfg.DB = resolveDB(*dbPath, cfg.DB, absVault)
 
 	db, err := store.Open(cfg.DB)
 	if err != nil {
@@ -477,14 +513,20 @@ func cmdList(args []string) error {
 }
 
 // ============================================================
-// serve — MCP stdio server
+// export — graph serialization
 // ============================================================
 
-func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+func cmdExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
-	vault := fs.String("vault", "", "path to the vault root (enables fsnotify live-sync; omit to serve a static DB)")
+	format := fs.String("format", "dot", "output format: dot | json")
+	typesCSV := fs.String("types", "", `comma-separated node types to include (default: all). Values: note,section,tag,folder`)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	types, err := parseNodeTypes(*typesCSV)
+	if err != nil {
 		return err
 	}
 
@@ -494,10 +536,73 @@ func cmdServe(args []string) error {
 	}
 	defer db.Close()
 
+	return query.Export(db, query.ExportFormat(*format), query.ExportOptions{Types: types}, os.Stdout)
+}
+
+func parseNodeTypes(csv string) ([]graph.NodeType, error) {
+	csv = strings.TrimSpace(csv)
+	if csv == "" {
+		return nil, nil
+	}
+	valid := map[string]graph.NodeType{
+		"note":    graph.NodeNote,
+		"section": graph.NodeSection,
+		"tag":     graph.NodeTag,
+		"folder":  graph.NodeFolder,
+	}
+	var out []graph.NodeType
+	for _, raw := range strings.Split(csv, ",") {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		t, ok := valid[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown node type %q (valid: note, section, tag, folder)", name)
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// ============================================================
+// serve — MCP stdio server
+// ============================================================
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	dbPath := fs.String("db", "", "path to graph database (default: <vault>/.vault-graph/graph.db, or .vault-graph/graph.db when -vault is unset)")
+	vault := fs.String("vault", "", "path to the vault root (enables fsnotify live-sync; omit to serve a static DB)")
+	configPath := fs.String("config", "", "path to .vault-graphrc (default: <vault>/.vault-graphrc if present)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	// Config discovery: if --vault is set we look there; otherwise only an
+	// explicit --config triggers a load. Without --vault there's no natural
+	// search root, so defaulting to the vault-less case keeps behavior
+	// predictable.
+	cfg := config.Default()
+	if *configPath != "" || *vault != "" {
+		searchRoot := *vault
+		c, err := loadConfig(*configPath, searchRoot)
+		if err != nil {
+			return err
+		}
+		cfg = c
+	}
+
+	resolvedDB := resolveDB(*dbPath, cfg.DB, *vault)
+	db, err := store.Open(resolvedDB)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
 	srv := vgmcp.NewServer(db)
 
 	// Log boot info to stderr so stdout stays clean for MCP JSON-RPC.
-	fmt.Fprintf(os.Stderr, "vault-graph MCP server listening on stdio (db=%s)\n", *dbPath)
+	fmt.Fprintf(os.Stderr, "vault-graph MCP server listening on stdio (db=%s)\n", resolvedDB)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -510,9 +615,8 @@ func cmdServe(args []string) error {
 		if err != nil {
 			return fmt.Errorf("resolve vault path: %w", err)
 		}
-		cfg := config.Default()
 		cfg.Vault = absVault
-		cfg.DB = *dbPath
+		cfg.DB = resolvedDB
 
 		watcher, err := builder.NewWatcher(absVault, db, cfg)
 		if err != nil {

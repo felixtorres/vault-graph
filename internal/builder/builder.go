@@ -247,7 +247,7 @@ func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) 
 				result.EdgesInserted++
 			}
 
-			if err := db.UpsertSync(tx, df.rel, df.info.ModTime().Unix(), df.hash); err != nil {
+			if err := db.UpsertSync(tx, df.rel, df.info.ModTime().Unix(), df.info.Size(), df.hash); err != nil {
 				return err
 			}
 		}
@@ -262,8 +262,20 @@ func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) 
 	return result, nil
 }
 
-// collectDirty walks the paths, stats and reads each, and returns the
-// files whose (mtime, content_hash) have changed since the last sync.
+// collectDirty walks the paths and returns the files whose
+// (mtime, size, content_hash) have changed since the last sync.
+//
+// Fast path: when a file's (mtime, size) tuple matches the stored sync row,
+// we trust it and skip os.ReadFile + hash entirely. For a no-op sync this
+// turns O(n file reads + n hashes) into O(n stats).
+//
+// Using size alongside mtime defends against the same-second-edit race:
+// on filesystems with second-resolution mtime (most), editing a file twice
+// within the same second leaves mtime unchanged. An edit that preserves
+// size AND keeps mtime constant would still slip by — that's a deliberate
+// trade, documented so callers know the fast path is heuristic. The
+// content-hash equality pass below also catches legitimate `touch`-style
+// mtime bumps that didn't change bytes.
 func collectDirty(vault string, paths []string, db *store.DB) ([]dirtyFile, int, error) {
 	dirty := make([]dirtyFile, 0, len(paths))
 	skipped := 0
@@ -273,17 +285,37 @@ func collectDirty(vault string, paths []string, db *store.DB) ([]dirtyFile, int,
 		if err != nil {
 			return nil, 0, fmt.Errorf("stat %q: %w", rel, err)
 		}
+
+		prevMtime, prevSize, prevHash, err := db.GetSync(rel)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		curMtime := info.ModTime().Unix()
+		curSize := info.Size()
+
+		// Fast path: (mtime, size) pair matches. Row was written with
+		// v2 schema (prevSize > 0) so the comparison is meaningful.
+		if prevMtime != 0 && prevSize > 0 && prevMtime == curMtime && prevSize == curSize {
+			skipped++
+			continue
+		}
+
 		content, err := os.ReadFile(abs)
 		if err != nil {
 			return nil, 0, fmt.Errorf("read %q: %w", rel, err)
 		}
 		hash := contentHash(content)
 
-		prevMtime, prevHash, err := db.GetSync(rel)
-		if err != nil {
-			return nil, 0, err
-		}
-		if prevMtime == info.ModTime().Unix() && prevHash == hash {
+		// Slow path verified content-identical (e.g. `touch` or a v1 row
+		// that didn't store size). Patch the sync row forward so the next
+		// run hits the fast path, and skip re-indexing.
+		if prevHash != "" && prevHash == hash {
+			if err := db.WithTx(func(tx *sql.Tx) error {
+				return db.UpsertSync(tx, rel, curMtime, curSize, prevHash)
+			}); err != nil {
+				return nil, 0, err
+			}
 			skipped++
 			continue
 		}
