@@ -30,6 +30,8 @@ import (
 // BuildResult is a short tally returned by Build for the CLI to print.
 type BuildResult struct {
 	NotesIndexed   int
+	NotesRemoved   int // pure deletes — path vanished from the vault
+	NotesRenamed   int // old path gone, content hash matched a new path
 	EdgesInserted  int
 	TagsCreated    int
 	StubsCreated   int
@@ -50,7 +52,9 @@ type dirtyFile struct {
 }
 
 // Build indexes vault into db honoring cfg.IgnoreGlobs. Safe to call
-// against an already-populated db — unchanged files are skipped.
+// against an already-populated db — unchanged files are skipped, vanished
+// files are removed, and content-hash-matched renames preserve node ids
+// (and therefore inbound edges).
 func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) {
 	start := time.Now()
 	result := &BuildResult{}
@@ -68,6 +72,37 @@ func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) 
 	}
 	result.Skipped = skipped
 
+	// Diff walked paths against the sync table to find vanished paths,
+	// then split those into true deletions vs renames by matching content
+	// hashes against the dirty set.
+	walkedSet := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		walkedSet[p] = true
+	}
+	syncRows, err := db.AllSyncRows()
+	if err != nil {
+		return nil, err
+	}
+	dirtyByHash := make(map[string]int, len(dirty))
+	for i, d := range dirty {
+		dirtyByHash[d.hash] = i
+	}
+	var (
+		deletedPaths []string
+		renames      = map[string]string{} // oldPath → newPath
+	)
+	for _, row := range syncRows {
+		if walkedSet[row.Path] {
+			continue
+		}
+		if idxInDirty, ok := dirtyByHash[row.ContentHash]; ok {
+			renames[row.Path] = dirty[idxInDirty].rel
+			delete(dirtyByHash, row.ContentHash) // ensure 1:1 pairing
+			continue
+		}
+		deletedPaths = append(deletedPaths, row.Path)
+	}
+
 	for i := range dirty {
 		pr, err := parser.Parse(dirty[i].content, filepath.Join(vault, dirty[i].rel))
 		if err != nil {
@@ -77,6 +112,31 @@ func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) 
 	}
 
 	err = db.WithTx(func(tx *sql.Tx) error {
+		// Handle renames first: move the node to the new path so pass 1's
+		// upsert finds the existing id rather than creating a new one. This
+		// preserves every inbound edge pointing at the old path.
+		for oldPath, newPath := range renames {
+			if err := db.RenameNode(tx, oldPath, newPath); err != nil {
+				return err
+			}
+			if err := db.DeleteSync(tx, oldPath); err != nil {
+				return err
+			}
+			result.NotesRenamed++
+		}
+
+		// Handle true deletions: remove the node (cascade takes the edges)
+		// and the sync row.
+		for _, p := range deletedPaths {
+			if err := db.DeleteNodeByPath(tx, p); err != nil {
+				return err
+			}
+			if err := db.DeleteSync(tx, p); err != nil {
+				return err
+			}
+			result.NotesRemoved++
+		}
+
 		pathToNodeID := make(map[string]int64, len(dirty))
 		tagToID := make(map[string]int64)
 		folderToID := make(map[string]int64)

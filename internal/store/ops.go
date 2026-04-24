@@ -83,6 +83,59 @@ func (d *DB) DeleteEdgesFromSource(tx *sql.Tx, id int64) (int64, error) {
 	return res.RowsAffected()
 }
 
+// SyncRow is one entry in the `sync` table.
+type SyncRow struct {
+	Path        string
+	Mtime       int64
+	ContentHash string
+}
+
+// AllSyncRows returns every row of the sync table. Used by the builder to
+// diff against the current vault walk and discover deletions + renames.
+func (d *DB) AllSyncRows() ([]SyncRow, error) {
+	rows, err := d.sqlDB.Query(`SELECT path, mtime, content_hash FROM sync`)
+	if err != nil {
+		return nil, fmt.Errorf("scan sync: %w", err)
+	}
+	defer rows.Close()
+	var out []SyncRow
+	for rows.Next() {
+		var r SyncRow
+		if err := rows.Scan(&r.Path, &r.Mtime, &r.ContentHash); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// DeleteNodeByPath removes the node at path (and, via FK cascade, every
+// edge referencing it). Safe no-op if no row matches.
+func (d *DB) DeleteNodeByPath(tx *sql.Tx, path string) error {
+	if _, err := tx.Exec(`DELETE FROM nodes WHERE path = ?`, path); err != nil {
+		return fmt.Errorf("delete node %q: %w", path, err)
+	}
+	return nil
+}
+
+// DeleteSync removes a single sync row.
+func (d *DB) DeleteSync(tx *sql.Tx, path string) error {
+	if _, err := tx.Exec(`DELETE FROM sync WHERE path = ?`, path); err != nil {
+		return fmt.Errorf("delete sync %q: %w", path, err)
+	}
+	return nil
+}
+
+// RenameNode updates a note node's path in place, preserving its id (and
+// therefore every inbound edge). If oldPath doesn't exist, returns nil —
+// the subsequent upsert path will create it fresh.
+func (d *DB) RenameNode(tx *sql.Tx, oldPath, newPath string) error {
+	if _, err := tx.Exec(`UPDATE nodes SET path = ? WHERE path = ?`, newPath, oldPath); err != nil {
+		return fmt.Errorf("rename node %q → %q: %w", oldPath, newPath, err)
+	}
+	return nil
+}
+
 // UpsertSync records that path was indexed with the given mtime + content hash.
 func (d *DB) UpsertSync(tx *sql.Tx, path string, mtime int64, hash string) error {
 	const q = `

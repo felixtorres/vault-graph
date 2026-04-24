@@ -3,6 +3,7 @@ module github.com/felixtorres/vault-graph
 go 1.26.2
 
 require (
+	github.com/fsnotify/fsnotify v1.9.0
 	github.com/modelcontextprotocol/go-sdk v1.5.0
 	github.com/stretchr/testify v1.11.1
 	github.com/yuin/goldmark v1.8.2

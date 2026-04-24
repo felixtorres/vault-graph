@@ -131,6 +131,12 @@ func runBuild(args []string, kind string) error {
 	}
 	fmt.Printf("indexed %d notes, %d edges (%d skipped unchanged)\n",
 		res.NotesIndexed, res.EdgesInserted, res.Skipped)
+	if res.NotesRenamed > 0 {
+		fmt.Printf("  renamed: %d (ids preserved; inbound edges survived)\n", res.NotesRenamed)
+	}
+	if res.NotesRemoved > 0 {
+		fmt.Printf("  removed: %d (node + edges + sync row cleaned)\n", res.NotesRemoved)
+	}
 	if res.TagsCreated > 0 {
 		fmt.Printf("  tags: %d new\n", res.TagsCreated)
 	}
@@ -390,6 +396,7 @@ func cmdTags(args []string) error {
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	vault := fs.String("vault", "", "path to the vault root (enables fsnotify live-sync; omit to serve a static DB)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -407,6 +414,33 @@ func cmdServe(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Optional live-sync watcher. If --vault was provided, spin up a
+	// background fsnotify watcher so the DB tracks edits while the server
+	// is serving. Absent --vault, the DB is served as-is.
+	if *vault != "" {
+		absVault, err := filepath.Abs(*vault)
+		if err != nil {
+			return fmt.Errorf("resolve vault path: %w", err)
+		}
+		cfg := config.Default()
+		cfg.Vault = absVault
+		cfg.DB = *dbPath
+
+		watcher, err := builder.NewWatcher(absVault, db, cfg)
+		if err != nil {
+			return fmt.Errorf("watcher: %w", err)
+		}
+		watcher.Log = func(format string, a ...any) {
+			fmt.Fprintf(os.Stderr, "vault-graph: "+format+"\n", a...)
+		}
+		go func() {
+			if err := watcher.Run(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "vault-graph: watcher exited: %v\n", err)
+			}
+		}()
+		fmt.Fprintf(os.Stderr, "vault-graph: watching %s for changes\n", absVault)
+	}
 
 	if err := srv.Run(ctx, &sdk.StdioTransport{}); err != nil {
 		// A clean client disconnect closes stdio, which the SDK surfaces as
