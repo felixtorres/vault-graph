@@ -2,17 +2,25 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
+	"syscall"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/felixtorres/vault-graph/internal/builder"
 	"github.com/felixtorres/vault-graph/internal/config"
 	"github.com/felixtorres/vault-graph/internal/graph"
+	vgmcp "github.com/felixtorres/vault-graph/internal/mcp"
 	"github.com/felixtorres/vault-graph/internal/query"
 	"github.com/felixtorres/vault-graph/internal/store"
 )
@@ -31,6 +39,7 @@ var commands = map[string]cmd{
 	"backlinks": {cmdBacklinks, "Notes that link to the target"},
 	"related":   {cmdRelated, "Notes related by shared tag, same folder, or transitive link"},
 	"tags":      {cmdTags, "List tags with counts, or list notes for one tag"},
+	"serve":     {cmdServe, "Start the MCP server over stdio (registers 7 vault-graph tools)"},
 }
 
 func main() {
@@ -372,6 +381,42 @@ func cmdTags(args []string) error {
 		return nil
 	}
 	return writeJSON(out)
+}
+
+// ============================================================
+// serve — MCP stdio server
+// ============================================================
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	srv := vgmcp.NewServer(db)
+
+	// Log boot info to stderr so stdout stays clean for MCP JSON-RPC.
+	fmt.Fprintf(os.Stderr, "vault-graph MCP server listening on stdio (db=%s)\n", *dbPath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := srv.Run(ctx, &sdk.StdioTransport{}); err != nil {
+		// A clean client disconnect closes stdio, which the SDK surfaces as
+		// an EOF-flavored error. That's expected shutdown, not a failure.
+		if errors.Is(err, io.EOF) || strings.Contains(err.Error(), "EOF") {
+			return nil
+		}
+		return fmt.Errorf("mcp server: %w", err)
+	}
+	return nil
 }
 
 // ============================================================
