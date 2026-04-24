@@ -2,6 +2,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -11,32 +13,45 @@ import (
 	"github.com/felixtorres/vault-graph/internal/builder"
 	"github.com/felixtorres/vault-graph/internal/config"
 	"github.com/felixtorres/vault-graph/internal/graph"
+	"github.com/felixtorres/vault-graph/internal/query"
 	"github.com/felixtorres/vault-graph/internal/store"
 )
+
+type cmd struct {
+	fn   func(args []string) error
+	help string
+}
+
+var commands = map[string]cmd{
+	"init":      {cmdInit, "Index a vault and create .vault-graph/graph.db"},
+	"sync":      {cmdSync, "Re-index: pick up new/changed/deleted notes since last run"},
+	"stats":     {cmdStats, "Show vault overview (counts, orphans, most-connected notes)"},
+	"query":     {cmdQuery, "Subgraph around a target note (path or title) at configurable depth"},
+	"search":    {cmdSearch, "FTS5 search across titles + summaries + bodies"},
+	"backlinks": {cmdBacklinks, "Notes that link to the target"},
+	"related":   {cmdRelated, "Notes related by shared tag, same folder, or transitive link"},
+	"tags":      {cmdTags, "List tags with counts, or list notes for one tag"},
+}
 
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
 	}
-
-	switch os.Args[1] {
-	case "init":
-		if err := cmdInit(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-	case "stats":
-		if err := cmdStats(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-	case "-h", "--help", "help":
+	name := os.Args[1]
+	if name == "-h" || name == "--help" || name == "help" {
 		usage()
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", os.Args[1])
+		return
+	}
+	c, ok := commands[name]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", name)
 		usage()
 		os.Exit(2)
+	}
+	if err := c.fn(os.Args[2:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
 	}
 }
 
@@ -47,10 +62,16 @@ Usage:
   vault-graph <command> [flags]
 
 Commands:
-  init    Index a vault and create .vault-graph/graph.db
-  stats   Show vault overview (node/edge counts, orphans, most-connected notes)
-  help    Show this message
-
+`)
+	names := make([]string, 0, len(commands))
+	for n := range commands {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Printf("  %-10s %s\n", n, commands[n].help)
+	}
+	fmt.Print(`
 Run 'vault-graph <command> -h' for command-specific flags.
 `)
 }
@@ -60,8 +81,15 @@ func defaultDBPath(vault string) string {
 	return filepath.Join(vault, ".vault-graph", "graph.db")
 }
 
-func cmdInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
+// ============================================================
+// init / sync
+// ============================================================
+
+func cmdInit(args []string) error { return runBuild(args, "init") }
+func cmdSync(args []string) error { return runBuild(args, "sync") }
+
+func runBuild(args []string, kind string) error {
+	fs := flag.NewFlagSet(kind, flag.ExitOnError)
 	vault := fs.String("vault", ".", "path to the vault root")
 	dbPath := fs.String("db", "", "path to graph database (default: <vault>/.vault-graph/graph.db)")
 	if err := fs.Parse(args); err != nil {
@@ -87,12 +115,11 @@ func cmdInit(args []string) error {
 	}
 	defer db.Close()
 
-	fmt.Fprintf(os.Stderr, "indexing %s → %s\n", cfg.Vault, cfg.DB)
+	fmt.Fprintf(os.Stderr, "%s %s → %s\n", kind, cfg.Vault, cfg.DB)
 	res, err := builder.Build(cfg.Vault, db, cfg)
 	if err != nil {
 		return err
 	}
-
 	fmt.Printf("indexed %d notes, %d edges (%d skipped unchanged)\n",
 		res.NotesIndexed, res.EdgesInserted, res.Skipped)
 	if res.TagsCreated > 0 {
@@ -102,11 +129,15 @@ func cmdInit(args []string) error {
 		fmt.Printf("  stubs: %d unresolved wikilinks\n", res.StubsCreated)
 	}
 	if res.AmbiguousCount > 0 {
-		fmt.Printf("  ambiguous: %d (resolved to first candidate)\n", res.AmbiguousCount)
+		fmt.Printf("  ambiguous: %d (resolved by same-dir heuristic or first candidate)\n", res.AmbiguousCount)
 	}
 	fmt.Printf("  took %s\n", res.Duration.Round(1_000_000))
 	return nil
 }
+
+// ============================================================
+// stats
+// ============================================================
 
 func cmdStats(args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ExitOnError)
@@ -115,7 +146,6 @@ func cmdStats(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-
 	db, err := store.Open(*dbPath)
 	if err != nil {
 		return err
@@ -126,17 +156,14 @@ func cmdStats(args []string) error {
 	if err != nil {
 		return err
 	}
-
 	fmt.Println("nodes:")
 	for _, t := range sortedNodeTypes(s.NodesByType) {
 		fmt.Printf("  %-16s %d\n", string(t), s.NodesByType[t])
 	}
-
 	fmt.Println("edges:")
 	for _, t := range sortedEdgeTypes(s.EdgesByType) {
 		fmt.Printf("  %-18s %d\n", string(t), s.EdgesByType[t])
 	}
-
 	fmt.Printf("orphans: %d\n", s.OrphanCount)
 	fmt.Printf("stubs:   %d\n", s.StubCount)
 
@@ -147,6 +174,263 @@ func cmdStats(args []string) error {
 		}
 	}
 	return nil
+}
+
+// ============================================================
+// query / search / backlinks / related / tags
+// ============================================================
+
+func cmdQuery(args []string) error {
+	fs := flag.NewFlagSet("query", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	depth := fs.Int("depth", 2, "subgraph depth (hops from center)")
+	human := fs.Bool("human", false, "human-readable output (default: JSON)")
+	pos, err := parseAll(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return fmt.Errorf("query requires an argument: vault-graph query [flags] <target>")
+	}
+	target := pos[0]
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	res, err := query.Context(db, target, query.Options{Depth: *depth})
+	if err != nil {
+		return friendlyTargetErr(err, target)
+	}
+	if *human {
+		printContextHuman(res)
+		return nil
+	}
+	return writeJSON(res)
+}
+
+func cmdSearch(args []string) error {
+	fs := flag.NewFlagSet("search", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	limit := fs.Int("limit", 20, "max hits to return")
+	human := fs.Bool("human", false, "human-readable output (default: JSON)")
+	pos, err := parseAll(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return fmt.Errorf("search requires an argument: vault-graph search [flags] <text>")
+	}
+	text := pos[0]
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	hits, err := query.Search(db, text, query.Options{Limit: *limit})
+	if err != nil {
+		return err
+	}
+	if *human {
+		if len(hits) == 0 {
+			fmt.Println("no matches.")
+			return nil
+		}
+		for _, h := range hits {
+			fmt.Printf("%s  %s\n", h.Node.Path, h.Node.Title)
+			if h.Snippet != "" {
+				fmt.Printf("    %s\n", h.Snippet)
+			}
+		}
+		return nil
+	}
+	return writeJSON(hits)
+}
+
+func cmdBacklinks(args []string) error {
+	fs := flag.NewFlagSet("backlinks", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	limit := fs.Int("limit", 100, "max backlinks to return")
+	human := fs.Bool("human", false, "human-readable output (default: JSON)")
+	pos, err := parseAll(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return fmt.Errorf("backlinks requires an argument: vault-graph backlinks [flags] <target>")
+	}
+	target := pos[0]
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	links, err := query.Backlinks(db, target, query.Options{Limit: *limit})
+	if err != nil {
+		return friendlyTargetErr(err, target)
+	}
+	if *human {
+		if len(links) == 0 {
+			fmt.Println("no backlinks.")
+			return nil
+		}
+		for _, b := range links {
+			section := ""
+			if b.SectionPath != "" {
+				section = "  [" + b.SectionPath + "]"
+			}
+			fmt.Printf("%s  (%s)%s\n", b.Source.Path, b.EdgeType, section)
+		}
+		return nil
+	}
+	return writeJSON(links)
+}
+
+func cmdRelated(args []string) error {
+	fs := flag.NewFlagSet("related", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	limit := fs.Int("limit", 20, "max related notes to return")
+	human := fs.Bool("human", false, "human-readable output (default: JSON)")
+	pos, err := parseAll(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return fmt.Errorf("related requires an argument: vault-graph related [flags] <target>")
+	}
+	target := pos[0]
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	rel, err := query.Related(db, target, query.Options{Limit: *limit})
+	if err != nil {
+		return friendlyTargetErr(err, target)
+	}
+	if *human {
+		if len(rel) == 0 {
+			fmt.Println("no related notes.")
+			return nil
+		}
+		for _, r := range rel {
+			fmt.Printf("%-40s  %.1f  %s\n", r.Node.Path, r.Score, r.Reason)
+		}
+		return nil
+	}
+	return writeJSON(rel)
+}
+
+func cmdTags(args []string) error {
+	fs := flag.NewFlagSet("tags", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	limit := fs.Int("limit", 200, "max tags or notes to return")
+	human := fs.Bool("human", false, "human-readable output (default: JSON)")
+	pos, err := parseAll(fs, args)
+	if err != nil {
+		return err
+	}
+	filter := ""
+	if len(pos) > 0 {
+		filter = pos[0]
+	}
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	out, err := query.Tags(db, filter, query.Options{Limit: *limit})
+	if err != nil {
+		return err
+	}
+	if *human {
+		if filter == "" {
+			for _, t := range out {
+				fmt.Printf("  %4d  %s\n", t.Count, t.Name)
+			}
+			return nil
+		}
+		if len(out) == 0 {
+			fmt.Println("no notes for that tag.")
+			return nil
+		}
+		t := out[0]
+		fmt.Printf("#%s (%d notes)\n", t.Name, t.Count)
+		for _, n := range t.Notes {
+			fmt.Printf("  %s\n", n.Path)
+		}
+		return nil
+	}
+	return writeJSON(out)
+}
+
+// ============================================================
+// helpers
+// ============================================================
+
+// parseAll is like fs.Parse but survives positional args between flags.
+// Standard flag.Parse stops at the first non-flag; this helper re-parses
+// iteratively so `vault-graph query prxia --db foo.db` works as expected.
+func parseAll(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return positional, nil
+		}
+		positional = append(positional, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+func friendlyTargetErr(err error, target string) error {
+	if errors.Is(err, query.ErrNotFound) {
+		return fmt.Errorf("no note matches %q — pass an exact path like 2-Projects/foo/README.md", target)
+	}
+	return err
+}
+
+func writeJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func printContextHuman(res *query.ContextResult) {
+	fmt.Printf("center: %s  (%s)\n", res.Center.Path, res.Center.Title)
+	if res.Center.Summary != "" {
+		fmt.Printf("  %s\n", res.Center.Summary)
+	}
+	fmt.Printf("\ndepth %d, %d nodes, %d edges\n", res.Depth, len(res.Nodes), len(res.Edges))
+	fmt.Println("\nnodes:")
+	for _, n := range res.Nodes {
+		fmt.Printf("  %-40s  %s\n", n.Path, n.Title)
+		if n.Summary != "" && len(n.Summary) < 160 {
+			fmt.Printf("    %s\n", n.Summary)
+		}
+	}
+	if len(res.Edges) > 0 {
+		fmt.Println("\nedges:")
+		for _, e := range res.Edges {
+			section := ""
+			if e.SectionPath != "" {
+				section = "  [" + e.SectionPath + "]"
+			}
+			fmt.Printf("  %s  --%s-->  %s%s\n", e.FromPath, e.Type, e.ToPath, section)
+		}
+	}
 }
 
 func sortedNodeTypes(m map[graph.NodeType]int) []graph.NodeType {
