@@ -11,6 +11,32 @@ import (
 )
 
 // ============================================================
+// Output wrappers — the MCP spec requires structuredContent to be a JSON
+// object, so tools that naturally return a list wrap it in a single-field
+// record. The field name doubles as the semantic label for the list.
+// ============================================================
+
+type searchOut struct {
+	Hits []query.SearchResult `json:"hits"`
+}
+
+type backlinksOut struct {
+	Backlinks []query.BacklinkEntry `json:"backlinks"`
+}
+
+type relatedOut struct {
+	Related []query.RelatedEntry `json:"related"`
+}
+
+type tagsOut struct {
+	Tags []query.TagEntry `json:"tags"`
+}
+
+type listOut struct {
+	Notes []query.NodeBrief `json:"notes"`
+}
+
+// ============================================================
 // Input types — one per tool. `jsonschema` tag value IS the description.
 // ============================================================
 
@@ -81,7 +107,8 @@ func searchHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, sea
 		if err != nil {
 			return toolError(err), nil, nil
 		}
-		return jsonResult(res), res, nil
+		out := searchOut{Hits: res}
+		return jsonResult(out), out, nil
 	}
 }
 
@@ -91,7 +118,8 @@ func backlinksHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, 
 		if err != nil {
 			return toolError(err), nil, nil
 		}
-		return jsonResult(res), res, nil
+		out := backlinksOut{Backlinks: res}
+		return jsonResult(out), out, nil
 	}
 }
 
@@ -101,7 +129,8 @@ func relatedHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, re
 		if err != nil {
 			return toolError(err), nil, nil
 		}
-		return jsonResult(res), res, nil
+		out := relatedOut{Related: res}
+		return jsonResult(out), out, nil
 	}
 }
 
@@ -111,7 +140,8 @@ func tagsHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, tagsI
 		if err != nil {
 			return toolError(err), nil, nil
 		}
-		return jsonResult(res), res, nil
+		out := tagsOut{Tags: res}
+		return jsonResult(out), out, nil
 	}
 }
 
@@ -151,7 +181,8 @@ func listHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, listI
 		if err != nil {
 			return toolError(err), nil, nil
 		}
-		return jsonResult(res), res, nil
+		out := listOut{Notes: res}
+		return jsonResult(out), out, nil
 	}
 }
 

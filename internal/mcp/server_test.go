@@ -151,9 +151,11 @@ func TestMCP_Backlinks(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, res.IsError)
 
-	var entries []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &entries))
-	assert.Len(t, entries, 6, "expected 6 inbound edges to Alpha from the fixture")
+	var payload struct {
+		Backlinks []map[string]any `json:"backlinks"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &payload))
+	assert.Len(t, payload.Backlinks, 6, "expected 6 inbound edges to Alpha from the fixture")
 }
 
 func TestMCP_Related(t *testing.T) {
@@ -184,14 +186,16 @@ func TestMCP_Tags_Listing(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, res.IsError)
 
-	var entries []struct {
-		Name  string `json:"name"`
-		Count int    `json:"count"`
+	var payload struct {
+		Tags []struct {
+			Name  string `json:"name"`
+			Count int    `json:"count"`
+		} `json:"tags"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &entries))
+	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &payload))
 
 	found := map[string]int{}
-	for _, e := range entries {
+	for _, e := range payload.Tags {
 		found[e.Name] = e.Count
 	}
 	assert.Equal(t, 2, found["project"], "'project' tag should appear on Alpha + Beta")
@@ -253,15 +257,54 @@ func TestMCP_List_FrontmatterFilter(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, res.IsError)
 
-	var entries []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &entries))
+	var payload struct {
+		Notes []map[string]any `json:"notes"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &payload))
 
 	paths := map[string]bool{}
-	for _, e := range entries {
+	for _, e := range payload.Notes {
 		paths[e["path"].(string)] = true
 	}
 	assert.True(t, paths["Projects/Alpha.md"])
 	assert.True(t, paths["Projects/Beta.md"])
+}
+
+// TestMCP_StructuredContentIsObject pins the MCP-spec invariant that tripped
+// a live Claude Code client: `structuredContent` MUST be a JSON object, not
+// a bare array. Five tools (search, backlinks, related, tags, list) used to
+// return slices directly; each now wraps its list in a single-field record.
+func TestMCP_StructuredContentIsObject(t *testing.T) {
+	sess := connected(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cases := []struct {
+		tool    string
+		args    map[string]any
+		listKey string // expected single key whose value is the list
+	}{
+		{"vault_graph_search", map[string]any{"query": "widget"}, "hits"},
+		{"vault_graph_backlinks", map[string]any{"target": "Projects/Alpha.md"}, "backlinks"},
+		{"vault_graph_related", map[string]any{"target": "Alpha"}, "related"},
+		{"vault_graph_tags", map[string]any{}, "tags"},
+		{"vault_graph_list", map[string]any{"path_prefix": "Projects/"}, "notes"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			res, err := sess.CallTool(ctx, &sdk.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			require.NoError(t, err)
+			require.False(t, res.IsError, "tool call reported an error: %s", firstText(t, res))
+
+			// Text body must parse as an object with the expected list key.
+			var body map[string]any
+			require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &body),
+				"structuredContent JSON must be an object for %s", tc.tool)
+			_, ok := body[tc.listKey].([]any)
+			assert.True(t, ok, "%s: expected key %q to hold an array, got %T", tc.tool, tc.listKey, body[tc.listKey])
+		})
+	}
 }
 
 func TestMCP_NotFoundSurfacesAsToolError(t *testing.T) {
