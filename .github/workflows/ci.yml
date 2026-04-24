@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        # The eval harness t.Skip()s when VAULT_GRAPH_EVAL_VAULT isn't set
+        # and the developer's local fallback doesn't exist — CI falls
+        # through that skip cleanly. Everything else is self-contained.
+        run: go test ./... -count=1 -timeout 5m
+
+      - name: go build
+        run: go build -v ./...
