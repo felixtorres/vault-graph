@@ -1,7 +1,7 @@
 {
-  "run_at": "2026-04-24T11:09:52.612008402Z",
+  "run_at": "2026-04-24T11:21:44.781981507Z",
   "vault": "/home/felix/Documents/ClawdNotes",
-  "db": "/tmp/TestEvalHarness818031829/001/eval.db",
+  "db": "/tmp/TestEvalHarness1356020143/001/eval.db",
   "results": [
     {
       "name": "Q1:prxia-status",
@@ -10,11 +10,11 @@
       "today_bytes_read": 13593,
       "today_tokens_est": 3398,
       "vg_tool_calls": 1,
-      "vg_bytes_returned": 2459,
-      "vg_tokens_est": 614,
-      "token_reduction_x": 5.534201954397394,
+      "vg_bytes_returned": 2720,
+      "vg_tokens_est": 680,
+      "token_reduction_x": 4.997058823529412,
       "tool_call_reduction_x": 7,
-      "notes": "read 3 daily mentions | subgraph of 20 nodes"
+      "notes": "read 3 daily mentions | subgraph of 21 nodes"
     },
     {
       "name": "Q2:thematic-research",
@@ -33,14 +33,14 @@
       "name": "Q3:personal-website-backlinks",
       "description": "Which notes reference personal-website?",
       "today_tool_calls": 1,
-      "today_bytes_read": 139906,
-      "today_tokens_est": 34976,
+      "today_bytes_read": 140568,
+      "today_tokens_est": 35142,
       "vg_tool_calls": 1,
-      "vg_bytes_returned": 2138,
-      "vg_tokens_est": 534,
-      "token_reduction_x": 65.49812734082397,
+      "vg_bytes_returned": 2803,
+      "vg_tokens_est": 700,
+      "token_reduction_x": 50.20285714285714,
       "tool_call_reduction_x": 1,
-      "notes": "grep with context | 20 backlinks with section path"
+      "notes": "grep with context | 26 backlinks with section path"
     },
     {
       "name": "Q4:weekly-daily",
@@ -59,17 +59,17 @@
       "name": "Q5:db-insight-graph-blast-radius",
       "description": "About to archive db-insight-graph — what else needs updating?",
       "today_tool_calls": 7,
-      "today_bytes_read": 225647,
-      "today_tokens_est": 56411,
+      "today_bytes_read": 226046,
+      "today_tokens_est": 56511,
       "vg_tool_calls": 1,
-      "vg_bytes_returned": 12079,
-      "vg_tokens_est": 3019,
-      "token_reduction_x": 18.68532626697582,
+      "vg_bytes_returned": 6558,
+      "vg_tokens_est": 1639,
+      "token_reduction_x": 34.47895057962172,
       "tool_call_reduction_x": 7,
-      "notes": "grep + context-grep + 5 reads | 74 external references with section granularity"
+      "notes": "grep + context-grep + 5 reads | 44 external references with section granularity"
     }
   ],
-  "total_today_tokens": 131346,
-  "total_vg_tokens": 10022,
-  "aggregate_reduction_x": 13.10576731191379
+  "total_today_tokens": 131612,
+  "total_vg_tokens": 8874,
+  "aggregate_reduction_x": 14.831192247013748
 }

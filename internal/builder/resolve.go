@@ -23,18 +23,22 @@ func buildStemIndex(paths []string) stemIndex {
 	return idx
 }
 
-// resolveWikilink resolves w against the stem index.
+// resolveWikilink resolves w against the stem index, using sourcePath as
+// disambiguation context for basename collisions.
 //
 // Policy:
-//  1. If RawTarget ends in `.md` and matches a vault path exactly (case-
-//     insensitive), return Matched against that path.
-//  2. Look up the basename stem. Single candidate → Matched. No candidates
+//  1. Normalize the raw target — drop backslashes (common mistake: users
+//     escape dots like `[[foo\.md]]`) before any matching.
+//  2. If the normalized target ends in `.md` and matches a vault path
+//     exactly (case-insensitive), return Matched.
+//  3. Look up the basename stem. Single candidate → Matched. No candidates
 //     → Stub.
-//  3. Multiple candidates and RawTarget contains `/`: prefer a candidate
-//     whose path starts with the RawTarget prefix. If none, return
-//     Ambiguous with the full candidate list.
-//  4. Multiple candidates and no `/`: return Ambiguous.
-func (idx stemIndex) resolveWikilink(w parser.Wikilink) graph.ResolveResult {
+//  4. Multiple candidates and RawTarget contains `/`: prefer a candidate
+//     whose path starts with the RawTarget prefix.
+//  5. Multiple candidates and sourcePath is non-empty: prefer a candidate
+//     in the same directory as the source.
+//  6. Otherwise → Ambiguous with the full candidate list.
+func (idx stemIndex) resolveWikilink(w parser.Wikilink, sourcePath string) graph.ResolveResult {
 	result := graph.ResolveResult{
 		RawTarget:     w.RawTarget,
 		HeadingAnchor: w.HeadingAnchor,
@@ -42,7 +46,8 @@ func (idx stemIndex) resolveWikilink(w parser.Wikilink) graph.ResolveResult {
 		IsEmbed:       w.IsEmbed,
 	}
 
-	raw := w.RawTarget
+	// Normalize: drop backslashes ("escaped dot" mistake in Obsidian wikilinks).
+	raw := strings.ReplaceAll(w.RawTarget, `\`, "")
 	rawLower := strings.ToLower(raw)
 
 	// Exact-path match (raw ends in .md).
@@ -76,6 +81,19 @@ func (idx stemIndex) resolveWikilink(w parser.Wikilink) graph.ResolveResult {
 			}
 			for _, c := range candidates {
 				if strings.EqualFold(c, prefix) {
+					result.Status = graph.StatusMatched
+					result.ResolvedPath = c
+					return result
+				}
+			}
+		}
+		// Same-directory preference (dogfood finding: cross-project
+		// collisions like README.md / PRD.md / tasks.md are nearly always
+		// meant to be the one adjacent to the source note).
+		if sourcePath != "" {
+			sourceDir := filepath.ToSlash(filepath.Dir(sourcePath))
+			for _, c := range candidates {
+				if filepath.ToSlash(filepath.Dir(c)) == sourceDir {
 					result.Status = graph.StatusMatched
 					result.ResolvedPath = c
 					return result

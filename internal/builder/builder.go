@@ -111,7 +111,7 @@ func Build(vault string, db *store.DB, cfg config.Config) (*BuildResult, error) 
 			}
 
 			for _, w := range df.parsed.Wikilinks {
-				r := idx.resolveWikilink(w)
+				r := idx.resolveWikilink(w, df.rel)
 				targetID, context, err := targetFor(tx, db, r, pathToNodeID, result)
 				if err != nil {
 					return err

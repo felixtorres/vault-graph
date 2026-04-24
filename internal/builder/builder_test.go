@@ -201,22 +201,37 @@ func TestResolveWikilink_Disambiguation(t *testing.T) {
 		"Projects/Beta.md",
 	})
 
-	// Unique stem → matched.
-	got := idx.resolveWikilink(parserWL("Beta", false))
+	// Unique stem → matched regardless of source.
+	got := idx.resolveWikilink(parserWL("Beta", false), "")
 	assert.Equal(t, graph.StatusMatched, got.Status)
 	assert.Equal(t, "Projects/Beta.md", got.ResolvedPath)
 
-	// Ambiguous stem without slash → ambiguous with candidate list.
-	got = idx.resolveWikilink(parserWL("Alpha", false))
+	// Ambiguous stem without slash and without source context → ambiguous.
+	got = idx.resolveWikilink(parserWL("Alpha", false), "")
 	assert.Equal(t, graph.StatusAmbiguous, got.Status)
 	assert.Len(t, got.Candidates, 2)
 
 	// Ambiguous stem with disambiguating prefix → matched.
-	got = idx.resolveWikilink(parserWL("Projects/Alpha", false))
+	got = idx.resolveWikilink(parserWL("Projects/Alpha", false), "")
 	assert.Equal(t, graph.StatusMatched, got.Status)
 	assert.Equal(t, "Projects/Alpha.md", got.ResolvedPath)
 
+	// Ambiguous stem + source in one of the candidate directories → prefer
+	// the same-directory candidate.
+	got = idx.resolveWikilink(parserWL("Alpha", false), "Concepts/otherfile.md")
+	assert.Equal(t, graph.StatusMatched, got.Status)
+	assert.Equal(t, "Concepts/Alpha.md", got.ResolvedPath)
+
+	// Same setup but source in an unrelated directory → still ambiguous.
+	got = idx.resolveWikilink(parserWL("Alpha", false), "4-Resources/unrelated.md")
+	assert.Equal(t, graph.StatusAmbiguous, got.Status)
+
 	// Unknown → stub.
-	got = idx.resolveWikilink(parserWL("DoesNotExist", false))
+	got = idx.resolveWikilink(parserWL("DoesNotExist", false), "")
 	assert.Equal(t, graph.StatusStub, got.Status)
+
+	// Escaped-dot wikilink (user wrote `[[foo\.md]]`) → normalized and matched.
+	gotEscaped := idx.resolveWikilink(parserWL(`Projects/Beta\.md`, false), "")
+	assert.Equal(t, graph.StatusMatched, gotEscaped.Status)
+	assert.Equal(t, "Projects/Beta.md", gotEscaped.ResolvedPath)
 }
