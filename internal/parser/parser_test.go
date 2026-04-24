@@ -184,3 +184,23 @@ func TestWordCount(t *testing.T) {
 	assert.Greater(t, res.WordCount, 10)
 	assert.Less(t, res.WordCount, 100)
 }
+
+func TestLineNumbers(t *testing.T) {
+	// 1: # T
+	// 2: (blank)
+	// 3: Intro paragraph.
+	// 4: (blank)
+	// 5: ## Section
+	// 6: (blank)
+	// 7: See [[Alpha]] and tag #foo.
+	src := []byte("# T\n\nIntro paragraph.\n\n## Section\n\nSee [[Alpha]] and tag #foo.\n")
+	res, err := Parse(src, "test.md")
+	require.NoError(t, err)
+
+	require.Len(t, res.Headings, 2)
+	assert.Equal(t, 1, res.Headings[0].Line, "H1 is on line 1")
+	assert.Equal(t, 5, res.Headings[1].Line, "H2 is on line 5")
+
+	require.Len(t, res.Wikilinks, 1)
+	assert.Equal(t, 7, res.Wikilinks[0].LineNumber, "wikilink lives on line 7")
+}

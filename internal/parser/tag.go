@@ -11,7 +11,8 @@ import (
 // tagNode is the AST node for a single `#tag` occurrence.
 type tagNode struct {
 	ast.BaseInline
-	name string
+	name       string
+	byteOffset int
 }
 
 var kindTag = ast.NewNodeKind("Tag")
@@ -54,8 +55,9 @@ func (p *tagParser) Parse(_ ast.Node, block gmtext.Reader, _ parser.Context) ast
 		end++
 	}
 	name := string(line[1:end])
+	absOffset := segment.Start
 	block.Advance(end)
-	return &tagNode{name: name}
+	return &tagNode{name: name, byteOffset: absOffset}
 }
 
 func isAlpha(b byte) bool {

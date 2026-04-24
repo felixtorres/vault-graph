@@ -92,12 +92,14 @@ func Context(db *store.DB, target string, opts Options) (*ContextResult, error) 
 		return edges[i].ToPath < edges[j].ToPath
 	})
 
-	return &ContextResult{
+	result := &ContextResult{
 		Center: *center,
 		Depth:  opts.Depth,
 		Nodes:  filtered,
 		Edges:  edges,
-	}, nil
+	}
+	trimContextToBudget(result, opts.MaxTokens)
+	return result, nil
 }
 
 // Search runs a full-text match over nodes_fts and returns NodeBrief hits.

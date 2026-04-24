@@ -15,8 +15,9 @@ import (
 // ============================================================
 
 type contextIn struct {
-	Target string `json:"target" jsonschema:"vault-relative path or title of the note to center on"`
-	Depth  int    `json:"depth,omitempty" jsonschema:"how many hops to include (default 2)"`
+	Target    string `json:"target" jsonschema:"vault-relative path or title of the note to center on"`
+	Depth     int    `json:"depth,omitempty" jsonschema:"how many hops to include (default 2)"`
+	MaxTokens int    `json:"max_tokens,omitempty" jsonschema:"when > 0, trim summaries (and if needed, drop low-priority nodes) so the JSON payload fits this estimated token budget"`
 }
 
 type searchIn struct {
@@ -49,6 +50,14 @@ type pathIn struct {
 	MaxDepth int    `json:"max_depth,omitempty" jsonschema:"max hops to search (default 6)"`
 }
 
+type listIn struct {
+	Frontmatter map[string]string `json:"frontmatter,omitempty" jsonschema:"frontmatter key→value filters; all pairs must match (AND); empty value means 'key is set'"`
+	PathPrefix  string            `json:"path_prefix,omitempty" jsonschema:"only return notes whose path starts with this prefix, e.g. '2-Projects/'"`
+	After       string            `json:"after,omitempty" jsonschema:"ISO8601 prefix; modified_at inclusive lower bound, e.g. '2026-04-01'"`
+	Before      string            `json:"before,omitempty" jsonschema:"ISO8601 prefix; modified_at exclusive upper bound"`
+	Limit       int               `json:"limit,omitempty" jsonschema:"max notes to return (default 100)"`
+}
+
 // ============================================================
 // Handlers — each captures the *store.DB via closure.
 // Out is `any` so the SDK doesn't try to publish an output schema for each
@@ -58,7 +67,7 @@ type pathIn struct {
 
 func contextHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, contextIn) (*sdk.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *sdk.CallToolRequest, in contextIn) (*sdk.CallToolResult, any, error) {
-		res, err := query.Context(db, in.Target, query.Options{Depth: in.Depth})
+		res, err := query.Context(db, in.Target, query.Options{Depth: in.Depth, MaxTokens: in.MaxTokens})
 		if err != nil {
 			return toolError(err), nil, nil
 		}
@@ -123,6 +132,22 @@ func statsHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, stat
 func pathHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, pathIn) (*sdk.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *sdk.CallToolRequest, in pathIn) (*sdk.CallToolResult, any, error) {
 		res, err := query.Path(db, in.From, in.To, in.MaxDepth)
+		if err != nil {
+			return toolError(err), nil, nil
+		}
+		return jsonResult(res), res, nil
+	}
+}
+
+func listHandler(db *store.DB) func(context.Context, *sdk.CallToolRequest, listIn) (*sdk.CallToolResult, any, error) {
+	return func(ctx context.Context, _ *sdk.CallToolRequest, in listIn) (*sdk.CallToolResult, any, error) {
+		filter := query.ListFilter{
+			Frontmatter: in.Frontmatter,
+			PathPrefix:  in.PathPrefix,
+			After:       in.After,
+			Before:      in.Before,
+		}
+		res, err := query.List(db, filter, query.Options{Limit: in.Limit})
 		if err != nil {
 			return toolError(err), nil, nil
 		}

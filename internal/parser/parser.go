@@ -66,6 +66,7 @@ func Parse(content []byte, path string) (*ParseResult, error) {
 		Body:        string(content),
 		WordCount:   len(strings.Fields(string(content))),
 	}
+	lineStarts := computeLineStarts(content)
 
 	// Track the current heading breadcrumb while walking. AST order is
 	// document order, so whatever heading was last seen is the enclosing
@@ -94,9 +95,14 @@ func Parse(content []byte, path string) (*ParseResult, error) {
 				}
 				breadcrumb = append(breadcrumb, text)
 			}
+			line := 0
+			if lines := node.Lines(); lines != nil && lines.Len() > 0 {
+				line = lineOfOffset(lineStarts, lines.At(0).Start)
+			}
 			result.Headings = append(result.Headings, Heading{
 				Level: node.Level,
 				Text:  text,
+				Line:  line,
 			})
 		case *wikilinkNode:
 			result.Wikilinks = append(result.Wikilinks, Wikilink{
@@ -106,6 +112,7 @@ func Parse(content []byte, path string) (*ParseResult, error) {
 				HeadingAnchor: node.headingAnchor,
 				BlockID:       node.blockID,
 				InSection:     strings.Join(breadcrumb, " > "),
+				LineNumber:    lineOfOffset(lineStarts, node.byteOffset),
 			})
 		case *tagNode:
 			result.Tags = appendUnique(result.Tags, node.name)
@@ -166,6 +173,38 @@ func mergeFrontmatterTags(inline []string, frontmatter map[string]any) []string 
 		out = appendUnique(out, t)
 	}
 	return out
+}
+
+// computeLineStarts precomputes the byte offset of each line's first byte.
+// lineStarts[0] == 0; lineStarts[n] is the offset after the n-th newline.
+// Call once per Parse and pass to lineOfOffset.
+func computeLineStarts(content []byte) []int {
+	starts := []int{0}
+	for i, b := range content {
+		if b == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return starts
+}
+
+// lineOfOffset returns a 1-indexed line number for a byte offset, using a
+// precomputed line-start slice from computeLineStarts. O(log n) via
+// binary search.
+func lineOfOffset(lineStarts []int, offset int) int {
+	if offset < 0 || len(lineStarts) == 0 {
+		return 0
+	}
+	lo, hi := 0, len(lineStarts)-1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if lineStarts[mid] <= offset {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo + 1
 }
 
 // appendUnique appends s to list if no existing entry matches s

@@ -23,6 +23,7 @@ type wikilinkNode struct {
 	isEmbed       bool
 	headingAnchor string
 	blockID       string
+	byteOffset    int // absolute byte offset in source, for line-number lookup
 }
 
 var kindWikilink = ast.NewNodeKind("Wikilink")
@@ -45,7 +46,7 @@ type wikilinkParser struct{}
 func (p *wikilinkParser) Trigger() []byte { return []byte{'[', '!'} }
 
 func (p *wikilinkParser) Parse(_ ast.Node, block gmtext.Reader, _ parser.Context) ast.Node {
-	line, _ := block.PeekLine()
+	line, segment := block.PeekLine()
 
 	isEmbed := false
 	var offset int
@@ -100,6 +101,7 @@ func (p *wikilinkParser) Parse(_ ast.Node, block gmtext.Reader, _ parser.Context
 		return nil
 	}
 
+	absOffset := segment.Start
 	block.Advance(offset + end + 2)
 
 	return &wikilinkNode{
@@ -108,6 +110,7 @@ func (p *wikilinkParser) Parse(_ ast.Node, block gmtext.Reader, _ parser.Context
 		isEmbed:       isEmbed,
 		headingAnchor: heading,
 		blockID:       blockID,
+		byteOffset:    absOffset,
 	}
 }
 

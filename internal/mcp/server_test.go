@@ -238,6 +238,32 @@ func TestMCP_Path(t *testing.T) {
 	assert.Equal(t, 2, payload.Length, "Daily → Alpha → Beta")
 }
 
+func TestMCP_List_FrontmatterFilter(t *testing.T) {
+	sess := connected(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := sess.CallTool(ctx, &sdk.CallToolParams{
+		Name: "vault_graph_list",
+		Arguments: map[string]any{
+			"frontmatter": map[string]string{"type": "project"},
+			"path_prefix": "Projects/",
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, res.IsError)
+
+	var entries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(firstText(t, res)), &entries))
+
+	paths := map[string]bool{}
+	for _, e := range entries {
+		paths[e["path"].(string)] = true
+	}
+	assert.True(t, paths["Projects/Alpha.md"])
+	assert.True(t, paths["Projects/Beta.md"])
+}
+
 func TestMCP_NotFoundSurfacesAsToolError(t *testing.T) {
 	sess := connected(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

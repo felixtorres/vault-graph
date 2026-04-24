@@ -24,8 +24,9 @@ type EdgeBrief struct {
 
 // Options controls how query functions behave.
 type Options struct {
-	Depth int // hops from center for Context
-	Limit int // max result rows for Search / Backlinks / Related / Tags
+	Depth     int // hops from center for Context
+	Limit     int // max result rows for Search / Backlinks / Related / Tags
+	MaxTokens int // if > 0, trim the result so its JSON payload fits this estimated token budget. Approximated as bytes/4 (GPT-family). Applies to Context only for now — other queries should tune Limit.
 }
 
 // DefaultOptions returns sensible defaults.
@@ -67,4 +68,25 @@ type ContextResult struct {
 type SearchResult struct {
 	Node    NodeBrief `json:"node"`
 	Snippet string    `json:"snippet,omitempty"`
+}
+
+// ListFilter narrows a List() query by frontmatter values, path prefix,
+// and/or a modified_at date range.
+//
+// Frontmatter matches are AND-composed. Each entry requires the JSON path
+// `$.<key>` in the node's frontmatter to equal the given string. Empty
+// values match "key exists with any non-null value".
+//
+// After / Before are RFC3339 prefixes (e.g. "2026-04-01") compared against
+// the `modified_at` column. After is inclusive, Before is exclusive.
+type ListFilter struct {
+	Frontmatter map[string]string `json:"frontmatter,omitempty"`
+	PathPrefix  string            `json:"path_prefix,omitempty"`
+	After       string            `json:"after,omitempty"`
+	Before      string            `json:"before,omitempty"`
+}
+
+// IsEmpty reports whether f would match every note.
+func (f ListFilter) IsEmpty() bool {
+	return len(f.Frontmatter) == 0 && f.PathPrefix == "" && f.After == "" && f.Before == ""
 }

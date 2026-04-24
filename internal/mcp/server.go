@@ -74,4 +74,9 @@ func registerTools(srv *sdk.Server, db *store.DB) {
 		Name:        "vault_graph_path",
 		Description: "Shortest wikilink path (in hops) between two notes, treating the graph as undirected. Returns the edge sequence, or found=false when no path exists within max_depth.",
 	}, pathHandler(db))
+
+	sdk.AddTool(srv, &sdk.Tool{
+		Name:        "vault_graph_list",
+		Description: "List notes matching frontmatter filters, path prefix, and/or a modified_at date range. Backs 'what projects have status=active?' and 'what daily notes are from this week?' queries. Returns path + title + summary, newest first.",
+	}, listHandler(db))
 }

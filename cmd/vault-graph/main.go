@@ -39,7 +39,8 @@ var commands = map[string]cmd{
 	"backlinks": {cmdBacklinks, "Notes that link to the target"},
 	"related":   {cmdRelated, "Notes related by shared tag, same folder, or transitive link"},
 	"tags":      {cmdTags, "List tags with counts, or list notes for one tag"},
-	"serve":     {cmdServe, "Start the MCP server over stdio (registers 7 vault-graph tools)"},
+	"list":      {cmdList, "List notes by frontmatter filter, path prefix, and/or date range"},
+	"serve":     {cmdServe, "Start the MCP server over stdio (registers all vault-graph tools)"},
 }
 
 func main() {
@@ -199,6 +200,7 @@ func cmdQuery(args []string) error {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
 	depth := fs.Int("depth", 2, "subgraph depth (hops from center)")
+	maxTokens := fs.Int("max-tokens", 0, "when > 0, trim summaries / drop low-priority nodes so the JSON fits this estimated token budget")
 	human := fs.Bool("human", false, "human-readable output (default: JSON)")
 	pos, err := parseAll(fs, args)
 	if err != nil {
@@ -215,7 +217,7 @@ func cmdQuery(args []string) error {
 	}
 	defer db.Close()
 
-	res, err := query.Context(db, target, query.Options{Depth: *depth})
+	res, err := query.Context(db, target, query.Options{Depth: *depth, MaxTokens: *maxTokens})
 	if err != nil {
 		return friendlyTargetErr(err, target)
 	}
@@ -387,6 +389,91 @@ func cmdTags(args []string) error {
 		return nil
 	}
 	return writeJSON(out)
+}
+
+// ============================================================
+// list — filtered note listing
+// ============================================================
+
+// fmFlag collects multiple --fm key=value pairs into a map.
+type fmFlag map[string]string
+
+func (f fmFlag) String() string {
+	if len(f) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(f))
+	for k, v := range f {
+		parts = append(parts, k+"="+v)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+func (f fmFlag) Set(s string) error {
+	// Accept either "key=value" (one flag per pair) or "k1=v1,k2=v2" (single
+	// flag with comma-joined pairs). The latter matches CLI conventions
+	// where repeating a flag isn't ergonomic in scripts.
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq < 0 {
+			f[part] = "" // key-exists match
+			continue
+		}
+		f[part[:eq]] = part[eq+1:]
+	}
+	return nil
+}
+
+func cmdList(args []string) error {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	dbPath := fs.String("db", ".vault-graph/graph.db", "path to graph database")
+	pathPrefix := fs.String("path-prefix", "", `only match notes whose path starts with this prefix, e.g. "2-Projects/"`)
+	after := fs.String("after", "", "modified_at inclusive lower bound (ISO prefix, e.g. 2026-04-01)")
+	before := fs.String("before", "", "modified_at exclusive upper bound (ISO prefix)")
+	limit := fs.Int("limit", 100, "max notes to return")
+	human := fs.Bool("human", false, "human-readable output (default: JSON)")
+	fm := fmFlag{}
+	fs.Var(fm, "fm", `frontmatter filter: "key=value" (repeatable) or "k1=v1,k2=v2"; empty value means key-is-set`)
+
+	if _, err := parseAll(fs, args); err != nil {
+		return err
+	}
+
+	db, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	res, err := query.List(db, query.ListFilter{
+		Frontmatter: fm,
+		PathPrefix:  *pathPrefix,
+		After:       *after,
+		Before:      *before,
+	}, query.Options{Limit: *limit})
+	if err != nil {
+		return err
+	}
+
+	if *human {
+		if len(res) == 0 {
+			fmt.Println("no matches.")
+			return nil
+		}
+		for _, n := range res {
+			fmt.Printf("%s  %s\n", n.Path, n.Title)
+			if n.Summary != "" && len(n.Summary) < 180 {
+				fmt.Printf("    %s\n", n.Summary)
+			}
+		}
+		return nil
+	}
+	return writeJSON(res)
 }
 
 // ============================================================
